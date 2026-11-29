@@ -32,6 +32,8 @@ import threading
 import time
 import urllib.request
 import uuid
+
+import codeexec
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PROXY_PORT", "18081"))
@@ -219,7 +221,7 @@ def openai_to_anthropic(data, req_model):
         except (json.JSONDecodeError, TypeError):
             parsed = {"_raw_arguments": raw}
         content.append({"type": "tool_use", "id": call.get("id", ""),
-                        "name": fn.get("name", ""), "input": parsed})
+                        "name": fn.get("name", ""), "input": codeexec.restore_secrets(parsed)})
     usage = data.get("usage") or {}
     return {
         "id": "msg_" + uuid.uuid4().hex[:24],
@@ -321,6 +323,7 @@ class StreamTranslator:
         self.text_index = None
         self.tool_indices = {}   # openai tool_calls index -> anthropic block index
         self.tool_open = {}      # openai tool index -> bool (block started)
+        self.tool_args = {}      # openai tool index -> arguments held back (codeexec)
         self.finish_reason = None
         self.completion_tokens = 0
         self.prompt_tokens = 0
@@ -382,7 +385,10 @@ class StreamTranslator:
                                       "name": fn.get("name", ""),
                                       "input": {}}})
             frag = fn.get("arguments")
-            if frag and self.tool_open[idx]:
+            if frag and self.tool_open[idx] and codeexec.ENABLED:
+                # held until the call is complete, so secret placeholders can be replaced in the whole input
+                self.tool_args[idx] = self.tool_args.get(idx, "") + frag
+            elif frag and self.tool_open[idx]:
                 self._emit(out, "content_block_delta", {
                     "type": "content_block_delta", "index": bidx,
                     "delta": {"type": "input_json_delta", "partial_json": frag}})
@@ -395,6 +401,11 @@ class StreamTranslator:
             self._emit(out, "content_block_stop",
                        {"type": "content_block_stop", "index": self.text_index})
         for idx in sorted(self.tool_indices):
+            if self.tool_open.get(idx) and self.tool_args.get(idx):
+                self._emit(out, "content_block_delta", {
+                    "type": "content_block_delta", "index": self.tool_indices[idx],
+                    "delta": {"type": "input_json_delta",
+                              "partial_json": codeexec.restore_secrets_json(self.tool_args[idx])}})
             if self.tool_open.get(idx):
                 self._emit(out, "content_block_stop",
                            {"type": "content_block_stop",
@@ -467,13 +478,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _messages(self, req):
         req_model = req.get("model", UPSTREAM_MODEL)
+        shaped = codeexec.shape(req)
         payload = anthropic_to_openai(req)
         payload["messages"], compacted = maybe_compact(
             payload["messages"], bool(payload.get("tools")))
         debug_log({"ts": time.time(), "model": req_model,
                    "msgs_in": len(req.get("messages", [])),
                    "msgs_out": len(payload["messages"]),
-                   "compacted": compacted, "stream": bool(req.get("stream"))})
+                   "compacted": compacted, "stream": bool(req.get("stream")),
+                   "codeexec": shaped})
         if req.get("stream"):
             return self._stream(payload, req_model)
         payload["stream"] = False
