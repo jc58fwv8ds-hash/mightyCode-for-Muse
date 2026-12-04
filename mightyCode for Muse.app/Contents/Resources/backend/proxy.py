@@ -57,16 +57,24 @@ _recap_cache = {}
 STATS = {"started_at": time.time(), "messages": 0, "probes": 0,
          "last_message_ts": 0.0, "upstream_ok": 0, "upstream_err": 0,
          "last_upstream_ok_ts": 0.0, "last_upstream_err": "",
-         "inflight": 0, "last_chunk_ts": 0.0}
+         "inflight": 0, "last_chunk_ts": 0.0,
+         "compactions": 0, "compact_errors": 0, "compact_fallbacks": 0,
+         "last_compact_ts": 0.0, "last_compact_error": ""}
 
 
 def _stat(**kw):
     with _lock:
         for k, v in kw.items():
-            if k in ("messages", "probes", "upstream_ok", "upstream_err", "inflight"):
+            if k in ("messages", "probes", "upstream_ok", "upstream_err", "inflight",
+                     "compactions", "compact_errors", "compact_fallbacks"):
                 STATS[k] += v
             else:
                 STATS[k] = v
+
+
+def compact_log(msg):
+    print("[EoCC] " + msg, file=sys.stderr, flush=True)
+    debug_log({"compact": msg})
 
 
 def debug_log(obj):
@@ -248,8 +256,51 @@ def _upstream_chat(payload, timeout=1200):
         return json.loads(r.read())
 
 
+def _clip_text(t, n):
+    t = t if isinstance(t, str) else json.dumps(t, ensure_ascii=False)
+    return t if len(t) <= n else t[: n // 2] + "\n...[clipped]...\n" + t[-n // 2:]
+
+
+def _render_middle(middle):
+    """Render the middle turns as a clipped plain-text transcript for the
+    recap prompt. Raw JSON of the full middle could reach ~120k chars
+    (~55k estimated tokens), which by itself overflows the local model's
+    window and made every recap attempt fail. Per-message clipping keeps
+    the recap prompt bounded (~30k chars)."""
+    out = []
+    for m in middle:
+        role = m.get("role", "?")
+        content = m.get("content")
+        if content:
+            out.append("[%s] %s" % (role, _clip_text(content, 2000)))
+        for tc in m.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            out.append("[tool_call] %s %s" % (fn.get("name", ""),
+                                              _clip_text(fn.get("arguments", ""), 1000)))
+    return "\n".join(out)[:30000]
+
+
 def _is_plain_user(m):
     return m.get("role") == "user" and isinstance(m.get("content"), str)
+
+
+def _hard_truncate(messages, start, cut):
+    """Last-resort compaction when the model cannot write a recap: drop the
+    middle and keep system + task + recent window, with a bridge note.
+    Returning the full history here is what let sessions grow unbounded
+    (664k tokens observed 2026-12-03) until the Mac hung."""
+    _stat(compact_fallbacks=1)
+    head = messages[:start + 1]
+    bridge = [
+        {"role": "user",
+         "content": "[Context was truncated to fit the local model's budget "
+                    "because a recap could not be generated. Earlier middle "
+                    "turns were dropped; the original task and the most "
+                    "recent turns are kept.]"},
+        {"role": "assistant",
+         "content": "Understood. I will continue from the task and recent turns."},
+    ]
+    return head + bridge + messages[cut:]
 
 
 def maybe_compact(messages, has_tools):
@@ -281,24 +332,34 @@ def maybe_compact(messages, has_tools):
     key = hashlib.sha256(json.dumps(middle, ensure_ascii=False).encode()).hexdigest()
     recap = _recap_cache.get(key)
     if recap is None:
-        serial = json.dumps(middle, ensure_ascii=False)
-        if len(serial) > 120000:
-            serial = serial[:60000] + "\n...[truncated]...\n" + serial[-60000:]
+        serial = _render_middle(middle)
         try:
             data = _upstream_chat({
                 "model": UPSTREAM_MODEL, "max_tokens": 2048, "temperature": 0.2,
+                # The heretic models return reasoning separately; with thinking
+                # left on, reasoning can eat the whole token budget and content
+                # comes back empty, which silently disabled compaction.
+                "chat_template_kwargs": {"enable_thinking": False},
                 "messages": [
                     {"role": "system", "content": "You write compact session recaps."},
                     {"role": "user", "content": RECAP_INSTRUCTION + serial},
                 ]})
-            recap = ((data["choices"][0]["message"].get("content") or "").strip())
+            msg0 = data["choices"][0]["message"]
+            recap = ((msg0.get("content") or msg0.get("reasoning_content")
+                      or msg0.get("reasoning") or "").strip())
         except Exception as e:  # never break the session over compaction
-            debug_log({"compact_error": repr(e)})
-            return messages, False
+            _stat(compact_errors=1, last_compact_error=repr(e)[:300])
+            compact_log("recap failed: %r; falling back to hard truncation" % (e,))
+            return _hard_truncate(messages, start, cut), True
         if not recap:
-            return messages, False
+            _stat(compact_errors=1, last_compact_error="empty recap")
+            compact_log("recap came back empty; falling back to hard truncation")
+            return _hard_truncate(messages, start, cut), True
         _recap_cache.clear()
         _recap_cache[key] = recap
+    _stat(compactions=1, last_compact_ts=time.time())
+    compact_log("compacted %d msgs (middle %d replaced by recap, %d chars)"
+                % (len(messages), len(middle), len(recap)))
     head = messages[:start + 1]
     bridge = [
         {"role": "user",
