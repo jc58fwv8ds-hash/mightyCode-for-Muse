@@ -212,6 +212,7 @@ class CCDriver:
         if model:
             env["ANTHROPIC_MODEL"] = model
             env["ANTHROPIC_SMALL_FAST_MODEL"] = model
+        env.setdefault("API_TIMEOUT_MS", "3600000")
         self.ready.clear()
         self.stderr_tail.clear()
         self.generation += 1

@@ -15,6 +15,10 @@ Extras:
   COMPACT_THRESHOLD estimated tokens, the oldest middle turns are replaced
   by a recap the model writes itself (task + recap + recent turns are
   kept), so the small local model can run long sessions in a small window.
+  The recap is cached per task and reused on later turns (only the
+  uncovered tail is sent); a failed recap is retried at most once per
+  RECAP_BACKOFF_SECS for that task, and hard truncation bounds the size
+  in between, so the history never grows unbounded.
 
 Environment:
   PROXY_PORT        listen port (default 18081)
@@ -22,6 +26,7 @@ Environment:
   UPSTREAM_MODEL    model id sent upstream (default "local-model")
   COMPACT_THRESHOLD estimated-token threshold for EoCC (default 48000, 0=off)
   RECENT_BUDGET     estimated tokens of recent turns kept verbatim (12000)
+  RECAP_BACKOFF_SECS per-task recap retry backoff (default 60)
   PROXY_DEBUG_LOG   optional path; appends one JSON line per request
 """
 import hashlib
@@ -41,6 +46,7 @@ UPSTREAM = os.environ.get("UPSTREAM_BASE", "http://127.0.0.1:18080/v1").rstrip("
 UPSTREAM_MODEL = os.environ.get("UPSTREAM_MODEL", "local-model")
 THRESHOLD = int(os.environ.get("COMPACT_THRESHOLD", "48000"))
 RECENT_BUDGET = int(os.environ.get("RECENT_BUDGET", "12000"))
+RECAP_BACKOFF_SECS = int(os.environ.get("RECAP_BACKOFF_SECS", "60"))
 DEBUG_LOG = os.environ.get("PROXY_DEBUG_LOG", "")
 
 RECAP_INSTRUCTION = (
@@ -51,7 +57,15 @@ RECAP_INSTRUCTION = (
 )
 
 _lock = threading.Lock()
-_recap_cache = {}
+# Stateful EoCC (the approach popularised by shi3z/mightyCode): key = the
+# task (first plain user message); value = {"n": number of leading messages
+# the recap covers, "recap": str}. Claude Code resends the full history on
+# every turn, so a stateless cache keyed by the middle turns never hits and
+# the recap was regenerated from scratch on every request past the
+# threshold. _recap_backoff maps a task key to the time.time() until which
+# recap generation for that task is suppressed after a failure.
+_recap_state = {}
+_recap_backoff = {}
 
 # Request counters for LocalCode's health checks (GET /stats).
 STATS = {"started_at": time.time(), "messages": 0, "probes": 0,
@@ -303,17 +317,78 @@ def _hard_truncate(messages, start, cut):
     return head + bridge + messages[cut:]
 
 
+def _task_key(task_msg):
+    content = task_msg.get("content")
+    raw = content if isinstance(content, str) else json.dumps(
+        content, ensure_ascii=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _recap_bridge(recap):
+    return [
+        {"role": "user",
+         "content": "[Context was compacted to fit the local model's budget. "
+                    "Recap of the earlier work:]\n\n" + recap},
+        {"role": "assistant",
+         "content": "Understood. I will continue from the recap."},
+    ]
+
+
+def _generate_recap(serial):
+    data = _upstream_chat({
+        "model": UPSTREAM_MODEL, "max_tokens": 2048, "temperature": 0.2,
+        # The heretic models return reasoning separately; with thinking
+        # left on, reasoning can eat the whole token budget and content
+        # comes back empty, which silently disabled compaction.
+        "chat_template_kwargs": {"enable_thinking": False},
+        "messages": [
+            {"role": "system", "content": "You write compact session recaps."},
+            {"role": "user", "content": RECAP_INSTRUCTION + serial},
+        ]})
+    msg0 = data["choices"][0]["message"]
+    return ((msg0.get("content") or msg0.get("reasoning_content")
+             or msg0.get("reasoning") or "").strip())
+
+
 def maybe_compact(messages, has_tools):
     """Return (messages, compacted?). Keeps system + first user (the task),
     replaces the middle with a model-written recap, keeps a recent window
-    that starts at a plain user message so tool pairs are never split."""
+    that starts at a plain user message so tool pairs are never split.
+
+    The recap is cached per task (see _recap_state): later turns reuse it
+    and only the uncovered tail is sent. If the tail outgrows the budget,
+    coverage is extended with a fresh recap that folds in the old one. A
+    failed recap is retried at most once per RECAP_BACKOFF_SECS for the
+    same task; in between, hard truncation bounds the size, so a failing
+    or unreachable model can never let the history grow unbounded."""
     if THRESHOLD <= 0 or not has_tools:
         return messages, False
-    if estimate_tokens(messages) <= THRESHOLD:
-        return messages, False
     start = 1 if messages and messages[0].get("role") == "system" else 0
-    if len(messages) <= start + 3:
+    key = None
+    state = None
+    candidate = None
+    if len(messages) > start and _is_plain_user(messages[start]):
+        key = _task_key(messages[start])
+        with _lock:
+            state = _recap_state.get(key)
+            if state and state["n"] > len(messages):
+                # client rewound / restarted under the same task text
+                _recap_state.pop(key, None)
+                _recap_backoff.pop(key, None)
+                state = None
+    if state:
+        candidate = (messages[:start + 1] + _recap_bridge(state["recap"])
+                     + messages[state["n"]:])
+        if estimate_tokens(candidate) <= THRESHOLD:
+            _stat(compactions=1, last_compact_ts=time.time())
+            compact_log("compacted %d msgs (cached recap reused, covers %d "
+                        "msgs, %d chars)"
+                        % (len(messages), state["n"], len(state["recap"])))
+            return candidate, True
+    elif estimate_tokens(messages) <= THRESHOLD:
         return messages, False
+    if len(messages) <= start + 3:
+        return (candidate, True) if state else (messages, False)
     # choose the cut: walk back from the end until RECENT_BUDGET is covered,
     # then advance to the next plain-user message boundary.
     acc, cut = 0, None
@@ -323,52 +398,48 @@ def maybe_compact(messages, has_tools):
             cut = i
             break
     if cut is None:
-        return messages, False
+        return (candidate, True) if state else (messages, False)
     while cut < len(messages) and not _is_plain_user(messages[cut]):
         cut += 1
-    middle = messages[start + 1:cut]
-    if not middle:
-        return messages, False
-    key = hashlib.sha256(json.dumps(middle, ensure_ascii=False).encode()).hexdigest()
-    recap = _recap_cache.get(key)
-    if recap is None:
+    if state and cut <= state["n"]:
+        # the uncovered tail already fits RECENT_BUDGET; nothing to extend
+        return candidate, True
+    if state:
+        # fold the old recap into the new one so coverage can move forward
+        serial = _render_middle(
+            [{"role": "user", "content": state["recap"]}]
+            + messages[state["n"]:cut])
+        covered = state["n"]
+    else:
+        middle = messages[start + 1:cut]
+        if not middle:
+            return messages, False
         serial = _render_middle(middle)
-        try:
-            data = _upstream_chat({
-                "model": UPSTREAM_MODEL, "max_tokens": 2048, "temperature": 0.2,
-                # The heretic models return reasoning separately; with thinking
-                # left on, reasoning can eat the whole token budget and content
-                # comes back empty, which silently disabled compaction.
-                "chat_template_kwargs": {"enable_thinking": False},
-                "messages": [
-                    {"role": "system", "content": "You write compact session recaps."},
-                    {"role": "user", "content": RECAP_INSTRUCTION + serial},
-                ]})
-            msg0 = data["choices"][0]["message"]
-            recap = ((msg0.get("content") or msg0.get("reasoning_content")
-                      or msg0.get("reasoning") or "").strip())
-        except Exception as e:  # never break the session over compaction
-            _stat(compact_errors=1, last_compact_error=repr(e)[:300])
-            compact_log("recap failed: %r; falling back to hard truncation" % (e,))
-            return _hard_truncate(messages, start, cut), True
-        if not recap:
-            _stat(compact_errors=1, last_compact_error="empty recap")
-            compact_log("recap came back empty; falling back to hard truncation")
-            return _hard_truncate(messages, start, cut), True
-        _recap_cache.clear()
-        _recap_cache[key] = recap
+        covered = start + 1
+    if key and time.time() < _recap_backoff.get(key, 0):
+        compact_log("recap generation in backoff for this task; "
+                    "falling back to hard truncation")
+        return _hard_truncate(messages, start, cut), True
+    try:
+        recap = _generate_recap(serial)
+        err = "" if recap else "empty recap"
+    except Exception as e:  # never break the session over compaction
+        recap = ""
+        err = repr(e)[:300]
+    if not recap:
+        _stat(compact_errors=1, last_compact_error=err)
+        compact_log("recap failed: %s; falling back to hard truncation" % err)
+        if key:
+            with _lock:
+                _recap_backoff[key] = time.time() + RECAP_BACKOFF_SECS
+        return _hard_truncate(messages, start, cut), True
+    if key:
+        with _lock:
+            _recap_state[key] = {"n": cut, "recap": recap}
     _stat(compactions=1, last_compact_ts=time.time())
     compact_log("compacted %d msgs (middle %d replaced by recap, %d chars)"
-                % (len(messages), len(middle), len(recap)))
-    head = messages[:start + 1]
-    bridge = [
-        {"role": "user",
-         "content": "[Context was compacted to fit the local model's budget. "
-                    "Recap of the earlier work:]\n\n" + recap},
-        {"role": "assistant",
-         "content": "Understood. I will continue from the recap."},
-    ]
-    return head + bridge + messages[cut:], True
+                % (len(messages), cut - covered, len(recap)))
+    return messages[:start + 1] + _recap_bridge(recap) + messages[cut:], True
 
 
 # --------------------------------------------------------------------------
